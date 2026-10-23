@@ -5,7 +5,7 @@
 >
 > Altri progetti di elettronica, Arduino, ESP32, Home Assistant e stampa 3D su **[www.emgi.it](https://www.emgi.it)**
 
-![Meteo 16×32 con ESP32 e WS2812B](immagini/cover-2026-meteo-16x32-con-esp32-e-ws2812b.png)
+![Meteo 16×32 con ESP32 e WS2812B](immagini/copertina-3d.jpg)
 
 In questo progetto ho realizzato un pannello meteo basato su ESP32 WROOM32 e due matrici LED WS2812B da 8×32 pixel, impilate per ottenere un display finale da 16×32 pixel.
 
