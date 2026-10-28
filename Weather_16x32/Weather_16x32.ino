@@ -1,30 +1,30 @@
 // ============================================================
-// Meteo_16x32 - ESP32 + 2 pannelli WS2812B 8x32 (tot 32x16)
+// Weather_16x32 - ESP32 + 2 WS2812B 8x32 panels (32x16 in total)
 // OpenWeather (lat/lon) + NTP + Web UI + OTA + NVS
 //
-// v2 (2026-10-07) - modifiche principali rispetto alla v1:
-//  - FIX: riavvio ogni 3 minuti dopo aver chiuso la pagina web
-//         (watchdog su /state rimosso, sostituito da controlli reali)
-//  - FIX: fasi lunari mai visibili (maschera nera disegnata in modo
-//         additivo = nessun effetto). Ora fase calcolata su ciclo
-//         sinodico reale e disegnata pixel per pixel.
-//  - FIX: icone disegnate in modo additivo (nuvole sature/bianche,
-//         nuvola "trasparente" sopra il sole). Ora i layer coprono.
-//  - FIX: possibile panic del watchdog durante OTA e durante il
-//         fetch meteo (WiFiClient::setTimeout in secondi su core 2.x)
-//         -> HTTPClient con timeout in ms + reset WDT.
-//  - FIX: confronti millis() non sicuri all'overflow (49 giorni).
-//  - Render solo al cambio frame (non piu' 30 fps continui).
-//  - v2.1: icone pixel-art 16x16 ridisegnate, animazione a 8 passi.
-//  - v2.2: icone sempre intere nel riquadro 16x16, posizione icona limitata (X 0..16, Y 0).
-//  - Ultimi dati meteo mantenuti a display se il fetch fallisce
-//    (diventano "--" solo dopo 3 intervalli o 30 min).
-//  - Salvataggio NVS ritardato (meno scritture flash con slider).
-//  - UI: slider non "saltano" durante il trascinamento, auto-reset
-//    configurabile, pulsante "Aggiorna meteo", temp con decimale,
-//    fase luna, uptime.
-//  - mDNS: http://meteo16x32.local
-//  - Credenziali opzionali in secrets.h (stessa cartella).
+// v2 (2026-10-07) - main changes from v1:
+//  - FIX: reboot every 3 minutes after closing the web page
+//         (watchdog on /state removed, replaced by real checks)
+//  - FIX: moon phases never visible (black mask drawn additively
+//         = no effect). The phase is now computed on the real synodic
+//         cycle and drawn pixel by pixel.
+//  - FIX: icons drawn additively (saturated/white clouds,
+//         "transparent" cloud over the sun). Layers now overlap properly.
+//  - FIX: possible watchdog panic during OTA and during the
+//         weather fetch (WiFiClient::setTimeout in seconds on core 2.x)
+//         -> HTTPClient with timeouts in ms + WDT reset.
+//  - FIX: millis() comparisons not safe at overflow (49 days).
+//  - Render only when the frame changes (no longer a continuous 30 fps).
+//  - v2.1: redrawn 16x16 pixel-art icons, 8-step animation.
+//  - v2.2: icons always fully inside the 16x16 box, icon position limited (X 0..16, Y 0).
+//  - Last weather data kept on the display if the fetch fails
+//    (they turn into "--" only after 3 intervals or 30 min).
+//  - Delayed NVS saving (fewer flash writes when moving sliders).
+//  - UI: sliders do not "jump" while dragging, configurable
+//    auto-reset, "Refresh weather" button, temperature with decimal,
+//    moon phase, uptime.
+//  - mDNS: http://weather16x32.local
+//  - Optional credentials in secrets.h (same folder).
 // ============================================================
 
 #include <WiFi.h>
@@ -39,7 +39,7 @@
 #include "esp_task_wdt.h"
 #include <ArduinoOTA.h>
 
-// Facoltativo: crea secrets.h nella cartella dello sketch con i #define
+// Optional: create secrets.h in the sketch folder with the #defines
 // WIFI_SSID, WIFI_PASS, OW_API_KEY_DEFAULT, OW_LAT_DEFAULT, OW_LON_DEFAULT
 #if defined(__has_include)
 #if __has_include("secrets.h")
@@ -54,7 +54,7 @@
 #define WIFI_PASS "Your wifi password"
 #endif
 #ifndef OTA_HOSTNAME
-#define OTA_HOSTNAME "Meteo16x32"
+#define OTA_HOSTNAME "Weather16x32"
 #endif
 #ifndef OW_API_KEY_DEFAULT
 #define OW_API_KEY_DEFAULT "Your OpenWeather API key"
@@ -72,7 +72,7 @@ constexpr uint8_t PANEL_H = 8;
 constexpr uint8_t MATRIX_W = 32;
 constexpr uint8_t MATRIX_H = 16;
 constexpr uint8_t ICON_SIZE = 16;
-constexpr uint8_t ICON_MAX_X = MATRIX_W - ICON_SIZE;  // icona sempre intera
+constexpr uint8_t ICON_MAX_X = MATRIX_W - ICON_SIZE;  // icon always fully visible
 constexpr uint8_t ICON_MAX_Y = MATRIX_H - ICON_SIZE;
 constexpr uint16_t PANEL_LEDS = PANEL_W * PANEL_H;
 constexpr uint16_t NUM_LEDS = MATRIX_W * MATRIX_H;
@@ -86,7 +86,7 @@ CRGB leds[NUM_LEDS];
 WebServer server(80);
 Preferences prefs;
 
-// ---------------- Impostazioni (NVS) ----------------
+// ---------------- Settings (NVS) ----------------
 uint8_t g_brightness = 18;  // 1..255
 CRGB g_colTemp = CRGB(255, 80, 0);
 CRGB g_colHum = CRGB(0, 160, 255);
@@ -104,7 +104,7 @@ uint16_t g_autoResetHours = 0;
 uint8_t g_iconPosX = 0;
 uint8_t g_iconPosY = 0;
 
-// ---------------- Stato runtime ----------------
+// ---------------- Runtime state ----------------
 bool g_isNight = false;
 bool g_forceNightPreview = false;
 unsigned long g_forceNightStartMs = 0;
@@ -113,8 +113,8 @@ constexpr unsigned long FORCE_NIGHT_MS = 15000UL;
 float g_tempC = NAN;
 int g_humidity = -1;
 char g_icon[4] = "03d";
-bool g_meteoOk = false;      // esito ultimo fetch
-bool g_haveMeteo = false;    // almeno un fetch riuscito
+bool g_meteoOk = false;      // result of the last fetch
+bool g_haveMeteo = false;    // at least one successful fetch
 unsigned long g_meteoLastOkMs = 0;
 unsigned long meteoLastTryMs = 0;
 bool g_meteoForce = false;
@@ -134,16 +134,16 @@ bool g_otaStarted = false;
 bool g_otaRunning = false;
 
 constexpr unsigned long HEALTH_PERIOD_MS = 5000UL;
-constexpr unsigned long WIFI_GRACE_MS = 30000UL;            // dopo 30 s offline: reconnect "duro"
+constexpr unsigned long WIFI_GRACE_MS = 30000UL;            // after 30 s offline: "hard" reconnect
 constexpr unsigned long WIFI_RECONNECT_INTERVAL_MS = 15000UL;
 constexpr unsigned long WIFI_OFFLINE_RESTART_MS = 15UL * 60UL * 1000UL; // 15 min offline -> reboot
-constexpr uint8_t METEO_FAIL_RESTART = 30;                   // 30 fetch falliti con WiFi OK -> reboot
+constexpr uint8_t METEO_FAIL_RESTART = 30;                   // 30 failed fetches with WiFi OK -> reboot
 constexpr unsigned long METEO_RETRY_MS = 60000UL;
 
 String OW_API_KEY = OW_API_KEY_DEFAULT;
 String OW_LAT = OW_LAT_DEFAULT;
 String OW_LON = OW_LON_DEFAULT;
-const char* OW_LANG = "it";
+const char* OW_LANG = "en";
 const char* OW_UNITS = "metric";
 
 enum WeatherIconKind : uint8_t {
@@ -162,7 +162,7 @@ enum WeatherIconKind : uint8_t {
 // Utility
 // ============================================================
 static inline bool elapsed(const unsigned long since, const unsigned long ms) {
-  return (millis() - since) >= ms;  // sicuro all'overflow
+  return (millis() - since) >= ms;  // overflow-safe
 }
 
 static inline uint8_t hex2b(const char c) {
@@ -216,7 +216,7 @@ static inline uint16_t hhmmToMinSafe(const String& hhmm, const uint16_t fallback
 }
 
 // ============================================================
-// Mapping matrice (serpentina verticale, pannello basso ruotato 180°)
+// Matrix mapping (vertical serpentine, lower panel rotated 180°)
 // ============================================================
 static inline uint16_t XY_panel(const uint8_t x, const uint8_t y) {
   const uint8_t yy = (x & 1) ? (PANEL_H - 1 - y) : y;
@@ -233,14 +233,14 @@ uint16_t XY(uint8_t x, uint8_t y) {
   return static_cast<uint16_t>(panel) * PANEL_LEDS + XY_panel(x, y);
 }
 
-// Scrive un pixel (sovrascrive) con clipping
+// Writes a pixel (overwrites) with clipping
 static inline void plot(const int x, const int y, const CRGB& c) {
   if (x < 0 || x >= MATRIX_W || y < 0 || y >= MATRIX_H) return;
   leds[XY(static_cast<uint8_t>(x), static_cast<uint8_t>(y))] = c;
 }
 
 // ============================================================
-// Giorno / notte e luminosita'
+// Day / night and brightness
 // ============================================================
 bool isNightBySchedule(const uint16_t nowMin) {
   if (g_dayStartMin == g_nightStartMin) return false;
@@ -405,7 +405,7 @@ bool fetchMeteo() {
   return true;
 }
 
-// I dati restano validi per 3 intervalli (minimo 30 minuti)
+// Data stay valid for 3 intervals (at least 30 minutes)
 bool meteoFresh() {
   if (!g_haveMeteo) return false;
   unsigned long maxAge = static_cast<unsigned long>(g_owIntervalMin) * 3UL * 60000UL;
@@ -416,23 +416,23 @@ bool meteoFresh() {
 void handleMeteo() {
   const unsigned long intervalMs = g_meteoOk ? static_cast<unsigned long>(g_owIntervalMin) * 60000UL : METEO_RETRY_MS;
   if (!g_meteoForce && !elapsed(meteoLastTryMs, intervalMs)) return;
-  if (WiFi.status() != WL_CONNECTED) return;  // riprova appena torna il WiFi
+  if (WiFi.status() != WL_CONNECTED) return;  // retry as soon as the WiFi is back
 
   g_meteoForce = false;
   meteoLastTryMs = millis();
   g_meteoOk = fetchMeteo();
   if (g_meteoOk) g_meteoFailStreak = 0;
   else if (g_meteoFailStreak < 250) g_meteoFailStreak++;
-  Serial.printf("[Meteo] %s (HTTP %d) T=%.1f H=%d icona=%s\n", g_meteoOk ? "OK" : "ERRORE", g_lastHttpCode,
+  Serial.printf("[Weather] %s (HTTP %d) T=%.1f H=%d icon=%s\n", g_meteoOk ? "OK" : "ERROR", g_lastHttpCode,
                 g_tempC, g_humidity, g_icon);
   updateNightFlag();
   g_dirty = true;
 }
 
 // ============================================================
-// Luna (ciclo sinodico reale)
+// Moon (real synodic cycle)
 // ============================================================
-// Restituisce la fase 0..1 (0 = nuova, 0.5 = piena)
+// Returns the phase 0..1 (0 = new, 0.5 = full)
 float moonPhase01() {
   if (!timeIsValid()) return 0.5f;
   constexpr double SYNODIC_DAYS = 29.530588853;
@@ -448,13 +448,13 @@ uint8_t moonIllumPct() {
 }
 
 // ============================================================
-// Icone 16x16 - pixel-art + animazione a 8 passi (step 0..7)
+// 16x16 icons - pixel art + 8-step animation (step 0..7)
 // ==== ICONS BEGIN
 // ============================================================
 static int g_clipX0 = 0, g_clipY0 = 0, g_clipX1 = 15, g_clipY1 = 15;
-static uint8_t g_iconBrPct = 100;  // attenuazione icona (notte)
+static uint8_t g_iconBrPct = 100;  // icon dimming (night)
 
-// Pixel dentro il riquadro icona (clipping) con attenuazione
+// Pixel inside the icon box (clipping) with dimming
 #ifndef ICON_CLIP_HOOK
 #define ICON_CLIP_HOOK()
 #endif
@@ -464,7 +464,7 @@ static inline void iplot(const int x, const int y, CRGB c) {
   plot(x, y, c);
 }
 
-// Toni nuvole: 0 bianca, 1 grigia chiara, 2 grigia scura (pioggia), 3 temporale
+// Cloud tones: 0 white, 1 light grey, 2 dark grey (rain), 3 thunderstorm
 static const uint8_t CLOUD_PAL[4][3][3] = {
   {{255, 255, 255}, {190, 200, 220}, {110, 122, 150}},
   {{200, 208, 225}, {145, 155, 178}, {85, 95, 120}},
@@ -477,16 +477,16 @@ static CRGB palColor(const char ch, const uint8_t tone) {
     case 'W': return CRGB(CLOUD_PAL[tone][0][0], CLOUD_PAL[tone][0][1], CLOUD_PAL[tone][0][2]);
     case 'G': return CRGB(CLOUD_PAL[tone][1][0], CLOUD_PAL[tone][1][1], CLOUD_PAL[tone][1][2]);
     case 'g': return CRGB(CLOUD_PAL[tone][2][0], CLOUD_PAL[tone][2][1], CLOUD_PAL[tone][2][2]);
-    case 'O': return CRGB(255, 110, 0);    // bordo sole
-    case 'Y': return CRGB(255, 190, 20);   // sole
-    case 'y': return CRGB(255, 240, 130);  // riflesso sole
-    case 'L': return CRGB(255, 220, 40);   // fulmine
-    case 'l': return CRGB(255, 255, 210);  // fulmine flash
+    case 'O': return CRGB(255, 110, 0);    // sun edge
+    case 'Y': return CRGB(255, 190, 20);   // sun
+    case 'y': return CRGB(255, 240, 130);  // sun highlight
+    case 'L': return CRGB(255, 220, 40);   // lightning
+    case 'l': return CRGB(255, 255, 210);  // lightning flash
     default:  return CRGB::Black;
   }
 }
 
-// Disegna uno sprite di stringhe ('.' = trasparente)
+// Draws a sprite made of strings ('.' = transparent)
 static void drawSprite(const int x0, const int y0, const char* const rows[], const uint8_t h, const uint8_t tone) {
   for (uint8_t y = 0; y < h; y++) {
     const char* r = rows[y];
@@ -546,7 +546,7 @@ static const char* const SPR_BOLT[7] = {
   "L....",
 };
 
-// Sole 16x16 con raggi che "pulsano" (cardinali / diagonali alternati)
+// 16x16 sun with "pulsing" rays (cardinal / diagonal alternating)
 static void drawSun(const int ox, const int oy, const uint8_t step) {
   const bool b = (step >> 2) & 1;
   const CRGB ray(255, 140, 0);
@@ -566,23 +566,23 @@ static void drawSun(const int ox, const int oy, const uint8_t step) {
   drawSprite(ox + 4, oy + 4, SPR_SUN_DISC, 8, 0);
 }
 
-// Sole piccolo (per "poco nuvoloso"): disco 6x6 centrato in (ox+10.5, oy+4.5)
+// Small sun (for "few clouds"): 6x6 disc centred at (ox+10.5, oy+4.5)
 static void drawSunSmall(const int ox, const int oy, const uint8_t step) {
   const bool b = (step >> 2) & 1;
   const CRGB ray(255, 140, 0);
-  if (!b) {  // raggi cardinali
+  if (!b) {  // cardinal rays
     iplot(ox + 10, oy + 0, ray); iplot(ox + 11, oy + 0, ray);
     iplot(ox + 10, oy + 9, ray); iplot(ox + 11, oy + 9, ray);
     iplot(ox + 6, oy + 4, ray);  iplot(ox + 6, oy + 5, ray);
     iplot(ox + 15, oy + 4, ray); iplot(ox + 15, oy + 5, ray);
-  } else {   // raggi diagonali
+  } else {   // diagonal rays
     iplot(ox + 7, oy + 1, ray);  iplot(ox + 14, oy + 1, ray);
     iplot(ox + 7, oy + 8, ray);  iplot(ox + 14, oy + 8, ray);
   }
   drawSprite(ox + 8, oy + 2, SPR_SUN_SMALL, 6, 0);
 }
 
-// Luna con fase reale, crateri, bordo; stelle che brillano
+// Moon with real phase, craters, rim; twinkling stars
 static void drawMoon(const int ox, const int oy, const float cx, const float cy, const float R, const uint8_t step, const bool stars) {
   if (stars) {
     static const int8_t sx[4] = {1, 14, 13, 2};
@@ -591,7 +591,7 @@ static void drawMoon(const int ox, const int oy, const float cx, const float cy,
       const uint8_t ph = (step + i * 3) & 7;
       if (ph < 2) {
         iplot(ox + sx[i], oy + sy[i], CRGB(255, 255, 220));
-        if (ph == 0) {  // scintillio a croce
+        if (ph == 0) {  // cross-shaped twinkle
           const CRGB a(70, 70, 110);
           iplot(ox + sx[i] - 1, oy + sy[i], a); iplot(ox + sx[i] + 1, oy + sy[i], a);
           iplot(ox + sx[i], oy + sy[i] - 1, a); iplot(ox + sx[i], oy + sy[i] + 1, a);
@@ -617,7 +617,7 @@ static void drawMoon(const int ox, const int oy, const float cx, const float cy,
       CRGB c;
       if (lit) {
         c = edge ? CRGB(215, 210, 170) : CRGB(245, 242, 205);
-        // crateri
+        // craters
         const int rx = static_cast<int>(lroundf(dx * 5.6f / R)), ry = static_cast<int>(lroundf(dy * 5.6f / R));
         if ((rx == -2 && ry == -2) || (rx == 1 && ry == 2) || (rx == 2 && ry == -1) || (rx == -2 && ry == 2))
           c = CRGB(185, 180, 145);
@@ -629,7 +629,7 @@ static void drawMoon(const int ox, const int oy, const float cx, const float cy,
   }
 }
 
-// Gocce che cadono (1 px per step, ciclo di 8 righe sotto la nuvola)
+// Falling drops (1 px per step, 8-row cycle below the cloud)
 static void drawRain(const int ox, const int oy, const uint8_t step, const bool heavy) {
   static const int8_t colsL[4] = {3, 6, 9, 12};
   static const int8_t offsL[4] = {0, 5, 2, 7};
@@ -639,7 +639,7 @@ static void drawRain(const int ox, const int oy, const uint8_t step, const bool 
   const CRGB head(90, 170, 255), tail(25, 70, 190);
   for (uint8_t i = 0; i < n; i++) {
     const int x = ox + (heavy ? colsH[i] : colsL[i]);
-    const int y = 8 + ((step + (heavy ? offsH[i] : offsL[i])) & 7);  // righe 8..15
+    const int y = 8 + ((step + (heavy ? offsH[i] : offsL[i])) & 7);  // rows 8..15
     iplot(x, oy + y, head);
     if (y - 1 >= 8) iplot(x, oy + y - 1, tail);
     if (heavy && y - 2 >= 8) iplot(x, oy + y - 2, CRGB(15, 40, 120));
@@ -651,8 +651,8 @@ static void drawSnow(const int ox, const int oy, const uint8_t step) {
   static const int8_t offs[4] = {0, 4, 2, 6};
   for (uint8_t i = 0; i < 4; i++) {
     const uint8_t t = (step + offs[i]) & 7;
-    const int y = oy + 9 + t * 6 / 8;            // scende piano (righe 9..14, bracci 8..15)
-    const int x = ox + cols[i] + (((t >> 1) & 1) ? 1 : 0) - 1;  // ondeggia
+    const int y = oy + 9 + t * 6 / 8;            // falls slowly (rows 9..14, arms 8..15)
+    const int x = ox + cols[i] + (((t >> 1) & 1) ? 1 : 0) - 1;  // sways
     const CRGB arm(110, 160, 255);
     iplot(x, y, CRGB(255, 255, 255));
     iplot(x, y - 1, arm);
@@ -671,7 +671,7 @@ static void drawFog(const int ox, const int oy, const uint8_t step, const uint8_
     const int shift = (i & 1) ? (b ? 1 : 0) : (b ? 0 : 1);
     const CRGB c = (i & 1) ? palColor('G', tone) : palColor('W', tone);
     for (int j = 0; j < lens[i]; j++) {
-      if (j == 3 + i) continue;  // piccolo stacco nella banda
+      if (j == 3 + i) continue;  // small gap in the band
       iplot(ox + x0s[i] + shift + j, oy + rowY[i], c);
     }
   }
@@ -750,7 +750,7 @@ void drawWeatherIcon16x16(const int x0, const int y0, const WeatherIconKind kind
       if (step != 3 && step != 6 && step != 7) {
         g_iconBrPct = 100;
         drawSprite(x0 + 5, y0 + 8, SPR_BOLT, 7, 0);
-        if (flash || step == 4) {  // flash: nucleo bianco
+        if (flash || step == 4) {  // flash: white core
           iplot(x0 + 8, y0 + 8, palColor('l', 0));
           iplot(x0 + 7, y0 + 9, palColor('l', 0));
           iplot(x0 + 7, y0 + 10, palColor('l', 0));
@@ -812,7 +812,7 @@ static inline void drawDegree2x2(const int x, const int y, const CRGB& col) {
 // ============================================================
 // Render
 // ============================================================
-constexpr int TEXT_MIN_X = 16;  // il testo non invade l'area icona standard
+constexpr int TEXT_MIN_X = 16;  // the text does not overlap the standard icon area
 
 uint8_t lastFrame = 255;
 bool lastNight = false;
@@ -827,7 +827,7 @@ void renderIfNeeded() {
   updateNightFlag();
 
   const unsigned long stepMs = max(60UL, animHalfPeriodMs() / 4UL);
-  const uint8_t frame = static_cast<uint8_t>((millis() / stepMs) & 7UL);  // step animazione 0..7
+  const uint8_t frame = static_cast<uint8_t>((millis() / stepMs) & 7UL);  // animation step 0..7
   const uint8_t effBr = effectiveBrightness();
   const bool fresh = meteoFresh();
   const int t = (fresh && !isnan(g_tempC)) ? static_cast<int>(lroundf(g_tempC)) : 99999;
@@ -858,7 +858,7 @@ void renderIfNeeded() {
 
   constexpr int RIGHT_EDGE = MATRIX_W - 1;
 
-  // Temperatura (in alto a destra) + simbolo gradi
+  // Temperature (top right) + degree symbol
   char ts[8];
   if (t == 99999) strcpy(ts, "--");
   else snprintf(ts, sizeof(ts), "%d", t);
@@ -867,7 +867,7 @@ void renderIfNeeded() {
   drawText3x5(tx, 1, ts, cTmp);
   drawDegree2x2(RIGHT_EDGE - 1, 1, cTmp);
 
-  // Umidita' (in basso a destra)
+  // Humidity (bottom right)
   char hs[8];
   if (hum != 9999) snprintf(hs, sizeof(hs), "%d%%", hum);
   else strcpy(hs, "--%");
@@ -875,7 +875,7 @@ void renderIfNeeded() {
   if (hx < TEXT_MIN_X) hx = TEXT_MIN_X;
   drawText3x5(hx, 10, hs, cHum);
 
-  // Indicatore WiFi assente: pixel rosso in basso a sinistra
+  // No-WiFi indicator: red pixel at the bottom left
   if (WiFi.status() != WL_CONNECTED) plot(0, MATRIX_H - 1, CRGB(120, 0, 0));
 
   FastLED.setBrightness(effBr);
@@ -926,7 +926,7 @@ String stateJson() {
            "\"moon_pct\":%u,\"uptime_s\":%lu,\"heap\":%u,\"prefs_pending\":%s"
            "}",
            wifi_ok ? "true" : "false", ipbuf, rssiBuf, dt,
-           g_isNight ? "NOTTE" : "GIORNO", g_forceNightPreview ? "true" : "false",
+           g_isNight ? "NIGHT" : "DAY", g_forceNightPreview ? "true" : "false",
            brPctFrom255(g_brightness), ctHex, chHex, ds, ns,
            g_owIntervalMin, g_autoResetHours, g_nightBrightnessPct, g_nightBrightnessMin, g_nightDimPct, g_animSpeedPct,
            g_meteoOk ? "true" : "false", meteoFresh() ? "true" : "false", g_lastHttpCode, g_icon, tempPart, humPart,
@@ -939,10 +939,10 @@ String stateJson() {
 
 const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!doctype html>
-<html lang="it">
+<html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Meteo 16x32</title>
+<title>Weather 16x32</title>
 <style>
 :root{--bg:#0b1020;--line:#273150;--txt:#ecf2ff;--mut:#97a6c7;--ok:#34d399;--bad:#fb7185;--acc:#60a5fa}
 *{box-sizing:border-box} body{margin:0;font-family:Inter,system-ui;background:radial-gradient(1000px 500px at 10% -10%,#1e2b52,transparent),var(--bg);color:var(--txt);padding:14px}
@@ -958,7 +958,7 @@ input[type=color]{padding:2px;width:60px;height:38px}
 .big{font-size:28px;font-weight:600}
 </style></head>
 <body><div class="wrap">
-  <div class="top"><h3 style="margin:0">Meteo 16x32</h3>
+  <div class="top"><h3 style="margin:0">Weather 16x32</h3>
     <div class="badge"><span class="dot" id="wDot"></span><span id="wifi">WiFi…</span></div>
     <div class="badge"><span class="dot" id="mDot"></span><span id="meteoState">OpenWeather…</span></div>
     <div class="badge mono" id="meta">--</div>
@@ -971,24 +971,24 @@ input[type=color]{padding:2px;width:60px;height:38px}
   </div>
   <div class="card">
     <div class="grid">
-      <div class="row"><div class="line"><b>Luminosità giorno %</b><span class="mono" id="brv">--</span></div><input id="br" type="range" min="1" max="100"></div>
-      <div class="row"><div class="line"><b>Luminosità notte (% del giorno)</b><span class="mono" id="nbpv">--</span></div><input id="nbp" type="range" min="1" max="100"></div>
-      <div class="row"><div class="line"><b>Luminosità minima notte</b><span class="mono" id="nbmv">--</span></div><input id="nbm" type="range" min="1" max="80"></div>
-      <div class="row"><div class="line"><b>Attenuazione testo notte %</b><span class="mono" id="ndpv">--</span></div><input id="ndp" type="range" min="1" max="100"></div>
-      <div class="row"><div class="line"><b>Velocità animazione %</b><span class="mono" id="aspv">--</span></div><input id="asp" type="range" min="1" max="100"></div>
-      <div class="row"><div class="line"><b>Intervallo OpenWeather (min)</b><span class="mono" id="owmv">--</span></div><select id="owm"><option>1</option><option>5</option><option>10</option><option>15</option><option>30</option><option>60</option><option>120</option></select></div>
-      <div class="row"><div class="line"><b>Colori</b><span class="small">Temperatura / Umidità</span></div><input id="ct" type="color"> <input id="ch" type="color"></div>
-      <div class="row"><div class="line"><b>Orari</b><span class="small">Inizio giorno / Inizio notte</span></div><input id="ds" type="time"> <input id="ns" type="time"></div>
-      <div class="row"><div class="line"><b>Posizione icona X</b><span class="mono" id="ixv">--</span></div><input id="ix" type="range" min="0" max="16"></div>
-      <div class="row"><div class="line"><b>Posizione icona Y</b><span class="mono" id="iyv">--</span></div><input id="iy" type="range" min="0" max="0"></div>
-      <div class="row"><div class="line"><b>Riavvio automatico</b><span class="small">ore (0 = mai)</span></div><select id="arh"><option value="0">Mai</option><option value="6">6 h</option><option value="12">12 h</option><option value="24">24 h</option><option value="48">48 h</option><option value="168">1 settimana</option><option value="720">1 mese</option></select></div>
+      <div class="row"><div class="line"><b>Day brightness %</b><span class="mono" id="brv">--</span></div><input id="br" type="range" min="1" max="100"></div>
+      <div class="row"><div class="line"><b>Night brightness (% of day)</b><span class="mono" id="nbpv">--</span></div><input id="nbp" type="range" min="1" max="100"></div>
+      <div class="row"><div class="line"><b>Minimum night brightness</b><span class="mono" id="nbmv">--</span></div><input id="nbm" type="range" min="1" max="80"></div>
+      <div class="row"><div class="line"><b>Night text dimming %</b><span class="mono" id="ndpv">--</span></div><input id="ndp" type="range" min="1" max="100"></div>
+      <div class="row"><div class="line"><b>Animation speed %</b><span class="mono" id="aspv">--</span></div><input id="asp" type="range" min="1" max="100"></div>
+      <div class="row"><div class="line"><b>OpenWeather interval (min)</b><span class="mono" id="owmv">--</span></div><select id="owm"><option>1</option><option>5</option><option>10</option><option>15</option><option>30</option><option>60</option><option>120</option></select></div>
+      <div class="row"><div class="line"><b>Colours</b><span class="small">Temperature / Humidity</span></div><input id="ct" type="color"> <input id="ch" type="color"></div>
+      <div class="row"><div class="line"><b>Times</b><span class="small">Day start / Night start</span></div><input id="ds" type="time"> <input id="ns" type="time"></div>
+      <div class="row"><div class="line"><b>Icon position X</b><span class="mono" id="ixv">--</span></div><input id="ix" type="range" min="0" max="16"></div>
+      <div class="row"><div class="line"><b>Icon position Y</b><span class="mono" id="iyv">--</span></div><input id="iy" type="range" min="0" max="0"></div>
+      <div class="row"><div class="line"><b>Automatic restart</b><span class="small">hours (0 = never)</span></div><select id="arh"><option value="0">Never</option><option value="6">6 h</option><option value="12">12 h</option><option value="24">24 h</option><option value="48">48 h</option><option value="168">1 week</option><option value="720">1 month</option></select></div>
     </div>
-    <div style="margin-top:12px" class="small">IP: <span class="mono" id="ip">--</span> · RSSI: <span class="mono" id="rssi">--</span> · Ora: <span class="mono" id="dt">--</span> · Uptime: <span class="mono" id="up">--</span> · Heap: <span class="mono" id="heap">--</span></div>
+    <div style="margin-top:12px" class="small">IP: <span class="mono" id="ip">--</span> · RSSI: <span class="mono" id="rssi">--</span> · Time: <span class="mono" id="dt">--</span> · Uptime: <span class="mono" id="up">--</span> · Heap: <span class="mono" id="heap">--</span></div>
     <div class="actions" style="margin-top:12px">
-      <button class="btn" id="save">Salva ora</button>
-      <button class="btn acc" id="pn">Preview notte (15 s)</button>
-      <button class="btn acc" id="rf">Aggiorna meteo</button>
-      <button class="btn danger" id="rst">Riavvia ESP32</button>
+      <button class="btn" id="save">Save now</button>
+      <button class="btn acc" id="pn">Night preview (15 s)</button>
+      <button class="btn acc" id="rf">Refresh weather</button>
+      <button class="btn danger" id="rst">Restart ESP32</button>
       <span class="small" id="msg">—</span>
     </div>
   </div>
@@ -997,38 +997,38 @@ input[type=color]{padding:2px;width:60px;height:38px}
 const $=id=>document.getElementById(id); let saveT=0, lastEdit=0;
 function dot(el,on){el.style.background=on?'var(--ok)':'var(--bad)'}
 function flash(t){$('msg').textContent=t;setTimeout(()=>$('msg').textContent='—',1500)}
-function fmtUp(s){const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'g ':'')+h+'h '+m+'m'}
+function fmtUp(s){const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+h+'h '+m+'m'}
 function ui(s){
- dot($('wDot'),!!s.wifi_ok);$('wifi').textContent=s.wifi_ok?`WiFi OK (${s.ip})`:'WiFi non connesso';
- dot($('mDot'),!!s.meteo_ok);$('meteoState').textContent=s.meteo_ok?'OpenWeather OK':`OpenWeather errore (${s.http})`;
- $('meta').textContent=`${s.mode}${s.preview_night?' (preview)':''} · luna ${s.moon_pct}% · fail=${s.meteo_fail_streak} · age=${s.meteo_age_s<0?'--':s.meteo_age_s+'s'}`;
+ dot($('wDot'),!!s.wifi_ok);$('wifi').textContent=s.wifi_ok?`WiFi OK (${s.ip})`:'WiFi not connected';
+ dot($('mDot'),!!s.meteo_ok);$('meteoState').textContent=s.meteo_ok?'OpenWeather OK':`OpenWeather error (${s.http})`;
+ $('meta').textContent=`${s.mode}${s.preview_night?' (preview)':''} · moon ${s.moon_pct}% · fail=${s.meteo_fail_streak} · age=${s.meteo_age_s<0?'--':s.meteo_age_s+'s'}`;
  $('ip').textContent=s.ip||'--';$('rssi').textContent=(s.rssi_dbm==null)?'--':`${s.rssi_dbm} dBm`;
  $('dt').textContent=s.datetime||'--';$('up').textContent=fmtUp(s.uptime_s);$('heap').textContent=s.heap;
  $('tbig').textContent=s.temp_c??'--';$('hbig').textContent=s.hum??'--';
- $('meteo').textContent=`icona ${s.icon}${s.meteo_fresh?'':' (dati scaduti)'}`;
- if(Date.now()-lastEdit<4000) return; // non sovrascrivere i controlli mentre li stai usando
+ $('meteo').textContent=`icon ${s.icon}${s.meteo_fresh?'':' (stale data)'}`;
+ if(Date.now()-lastEdit<4000) return; // do not overwrite the controls while you are using them
  $('br').value=s.br_pct;$('nbp').value=s.nbp;$('nbm').value=s.nbm;$('ndp').value=s.ndp;$('asp').value=s.asp;
  $('brv').textContent=s.br_pct;$('nbpv').textContent=s.nbp;$('nbmv').textContent=s.nbm;$('ndpv').textContent=s.ndp;$('aspv').textContent=s.asp;
  $('owm').value=String(s.owm);$('owmv').textContent=s.owm;$('arh').value=String(s.arh);
  $('ct').value=s.ct;$('ch').value=s.ch;$('ds').value=s.ds;$('ns').value=s.ns;
  $('ix').value=s.icon_x;$('iy').value=s.icon_y;$('ixv').textContent=s.icon_x;$('iyv').textContent=s.icon_y;
 }
-async function load(){try{const r=await fetch('/state',{cache:'no-store'});ui(await r.json());}catch(e){dot($('wDot'),false);$('wifi').textContent='ESP32 non raggiungibile'}}
+async function load(){try{const r=await fetch('/state',{cache:'no-store'});ui(await r.json());}catch(e){dot($('wDot'),false);$('wifi').textContent='ESP32 not reachable'}}
 function payload(commit){return {br_pct:+$('br').value,nbp:+$('nbp').value,nbm:+$('nbm').value,ndp:+$('ndp').value,asp:+$('asp').value,owm:+$('owm').value,arh:+$('arh').value,ct:$('ct').value,ch:$('ch').value,ds:$('ds').value,ns:$('ns').value,ix:+$('ix').value,iy:+$('iy').value,commit:commit?1:0}}
-async function send(commit){try{const r=await fetch('/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload(commit))});ui(await r.json());flash(commit?'Salvato in memoria':'Applicato')}catch(e){flash('Errore invio')}}
+async function send(commit){try{const r=await fetch('/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload(commit))});ui(await r.json());flash(commit?'Saved to memory':'Applied')}catch(e){flash('Send error')}}
 function debounceSend(){lastEdit=Date.now();clearTimeout(saveT);saveT=setTimeout(()=>send(false),200)}
 ['br','nbp','nbm','ndp','asp','ix','iy'].forEach(id=>$(id).addEventListener('input',()=>{$(id+'v').textContent=$(id).value;debounceSend();}));
 ['owm','arh','ct','ch','ds','ns'].forEach(id=>$(id).addEventListener('change',debounceSend));
 ['ct','ch'].forEach(id=>$(id).addEventListener('input',debounceSend));
 $('save').onclick=()=>{lastEdit=0;send(true)};
 $('pn').onclick=async()=>{const r=await fetch('/previewNight',{method:'POST'});ui(await r.json())};
-$('rf').onclick=async()=>{await fetch('/refresh',{method:'POST'});flash('Aggiornamento richiesto');setTimeout(load,6000)};
-$('rst').onclick=()=>{if(confirm('Riavviare ESP32?'))fetch('/restart',{method:'POST'}).then(()=>flash('Riavvio…'))};
+$('rf').onclick=async()=>{await fetch('/refresh',{method:'POST'});flash('Refresh requested');setTimeout(load,6000)};
+$('rst').onclick=()=>{if(confirm('Restart the ESP32?'))fetch('/restart',{method:'POST'}).then(()=>flash('Restarting…'))};
 load();setInterval(load,3000);
 </script></body></html>
 )rawliteral";
 
-// Lettura parametro da query/form o da body JSON piatto
+// Reads a parameter from query/form or from a flat JSON body
 static bool jsonValueStart(const String& key, const String& body, int& i) {
   const String k = String("\"") + key + "\"";
   i = body.indexOf(k);
@@ -1115,7 +1115,7 @@ void setupWeb() {
 }
 
 // ============================================================
-// OTA / WiFi / salute
+// OTA / WiFi / health
 // ============================================================
 void setupOTA() {
   ArduinoOTA.setHostname(OTA_HOSTNAME);
@@ -1125,8 +1125,8 @@ void setupOTA() {
     FastLED.clear(true);
   });
   ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
-    esp_task_wdt_reset();  // l'upload OTA blocca il loop: evita il panic del WDT
-    // barra di avanzamento sulla riga centrale
+    esp_task_wdt_reset();  // the OTA upload blocks the loop: avoid the WDT panic
+    // progress bar on the middle row
     const uint8_t n = total ? static_cast<uint8_t>((static_cast<uint64_t>(done) * MATRIX_W) / total) : 0;
     static uint8_t lastN = 255;
     if (n != lastN) {
@@ -1142,7 +1142,7 @@ void setupOTA() {
     g_otaRunning = false;
     g_dirty = true;
   });
-  ArduinoOTA.begin();  // avvia anche mDNS con l'hostname
+  ArduinoOTA.begin();  // also starts mDNS with the hostname
   MDNS.addService("http", "tcp", 80);
 }
 
@@ -1152,11 +1152,11 @@ void wifiEnsureConnected() {
     if (!g_otaStarted) {
       setupOTA();
       g_otaStarted = true;
-      Serial.printf("[WiFi] connesso, IP %s\n", WiFi.localIP().toString().c_str());
+      Serial.printf("[WiFi] connected, IP %s\n", WiFi.localIP().toString().c_str());
     }
     return;
   }
-  // l'autoreconnect del core prova da solo; dopo il periodo di grazia forziamo
+  // the core's auto-reconnect tries by itself; after the grace period we force it
   if (!elapsed(lastWifiOkMs, WIFI_GRACE_MS)) return;
   if (!elapsed(lastWifiTryMs, WIFI_RECONNECT_INTERVAL_MS)) return;
   lastWifiTryMs = millis();
@@ -1169,19 +1169,19 @@ void healthCheck() {
   if (!elapsed(lastHealthMs, HEALTH_PERIOD_MS)) return;
   lastHealthMs = millis();
   wifiEnsureConnected();
-  g_dirty = true;  // aggiorna indicatore WiFi
+  g_dirty = true;  // update the WiFi indicator
 
-  // WiFi assente troppo a lungo -> riavvio pulito
+  // WiFi missing for too long -> clean restart
   if (WiFi.status() != WL_CONNECTED && elapsed(lastWifiOkMs, WIFI_OFFLINE_RESTART_MS)) {
     if (g_prefsDirty) savePrefs();
     ESP.restart();
   }
-  // WiFi OK ma OpenWeather fallisce da troppo tempo (stack di rete bloccato)
+  // WiFi OK but OpenWeather has been failing for too long (network stack stuck)
   if (WiFi.status() == WL_CONNECTED && g_meteoFailStreak >= METEO_FAIL_RESTART) {
     if (g_prefsDirty) savePrefs();
     ESP.restart();
   }
-  // Riavvio programmato
+  // Scheduled restart
   if (g_autoResetHours > 0 && elapsed(bootMs, static_cast<unsigned long>(g_autoResetHours) * 3600000UL)) {
     if (g_prefsDirty) savePrefs();
     delay(100);
@@ -1196,15 +1196,15 @@ void setup() {
   Serial.begin(115200);
   delay(120);
   bootMs = millis();
-  Serial.println("\n[Meteo_16x32] avvio v2");
+  Serial.println("\n[Weather_16x32] starting v2");
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   esp_task_wdt_config_t wdt_cfg = {
     .timeout_ms = 15000,
-    .idle_core_mask = 0,  // solo il task loop
+    .idle_core_mask = 0,  // only the loop task
     .trigger_panic = true
   };
-  esp_task_wdt_reconfigure(&wdt_cfg);  // il core 3.x inizializza gia' il TWDT
+  esp_task_wdt_reconfigure(&wdt_cfg);  // core 3.x already initialises the TWDT
   esp_task_wdt_add(NULL);
 #else
   esp_task_wdt_init(15, true);
@@ -1218,12 +1218,12 @@ void setup() {
 
   loadPrefs();
 
-  // Splash: barra blu mentre si connette
+  // Splash: blue bar while connecting
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(OTA_HOSTNAME);
   WiFi.setAutoReconnect(true);
   WiFi.persistent(false);
-  WiFi.setSleep(false);  // web UI e OTA piu' reattivi
+  WiFi.setSleep(false);  // more responsive web UI and OTA
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 
   const unsigned long t0 = millis();
@@ -1242,9 +1242,9 @@ void setup() {
   if (WiFi.status() == WL_CONNECTED) {
     setupOTA();
     g_otaStarted = true;
-    Serial.printf("[WiFi] connesso a %s, IP %s, RSSI %d dBm\n", WIFI_SSID, WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    Serial.printf("[WiFi] connected to %s, IP %s, RSSI %d dBm\n", WIFI_SSID, WiFi.localIP().toString().c_str(), WiFi.RSSI());
   } else {
-    Serial.printf("[WiFi] NON connesso a %s (status %d)\n", WIFI_SSID, static_cast<int>(WiFi.status()));
+    Serial.printf("[WiFi] NOT connected to %s (status %d)\n", WIFI_SSID, static_cast<int>(WiFi.status()));
   }
 
   configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");
@@ -1258,11 +1258,11 @@ void setup() {
   g_meteoOk = fetchMeteo();
   meteoLastTryMs = millis();
   if (!g_meteoOk) g_meteoFailStreak = 1;
-  Serial.printf("[NTP] ora %s\n", timeIsValid() ? "OK" : "non ancora valida");
-  Serial.printf("[Meteo] %s (HTTP %d) T=%.1f H=%d icona=%s\n", g_meteoOk ? "OK" : "ERRORE", g_lastHttpCode,
+  Serial.printf("[NTP] time %s\n", timeIsValid() ? "OK" : "not valid yet");
+  Serial.printf("[Weather] %s (HTTP %d) T=%.1f H=%d icon=%s\n", g_meteoOk ? "OK" : "ERROR", g_lastHttpCode,
                 g_tempC, g_humidity, g_icon);
-  Serial.printf("[Icona] posizione X=%u Y=%u\n", g_iconPosX, g_iconPosY);
-  Serial.println("[Setup] completato - web UI su http://meteo16x32.local");
+  Serial.printf("[Icon] position X=%u Y=%u\n", g_iconPosX, g_iconPosY);
+  Serial.println("[Setup] done - web UI at http://weather16x32.local");
   updateNightFlag();
   g_dirty = true;
 }
